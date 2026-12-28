@@ -837,9 +837,8 @@ class QueryRequest(BaseModel):
 app = FastAPI(title="Meeting Context Navigator", version="1.0.0")
 _navigator: Optional[MeetingNavigator] = None
 API_KEY = os.environ.get('API_KEY')
-
 if not API_KEY:
-    raise ValueError("API_KEY environment variable must be set")
+    logger.warning("API_KEY is not set; API requests will be rejected until it is configured")
 
 
 def get_navigator() -> MeetingNavigator:
