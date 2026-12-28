@@ -222,6 +222,11 @@ class App:
                 'provider': 'meta'
             }
         }
+        
+        # Moderation category thresholds from UI configuration
+        self.hate_threshold = 0.7
+        self.violence_threshold = 0.7
+        self.sexual_threshold = 0.7
 
     def _validate_aws_region(self):
         """Validate AWS_REGION against known AWS regions using boto3."""
@@ -421,6 +426,55 @@ class App:
         logger.debug("Bedrock invocation successful")
         return response_body
 
+    def _apply_thresholds_to_result(self, result: dict) -> dict:
+        """
+        Adjust moderation action based on configured category thresholds.
+        
+        If any category score exceeds its threshold, the action is upgraded to 'flag'
+        (unless already 'block'). The reason is updated to mention the exceeded threshold(s).
+        
+        Args:
+            result: The moderation result from the model
+            
+        Returns:
+            Adjusted moderation result
+        """
+        adjusted = result.copy()
+        reasons = []
+        
+        categories = result.get("categories", {})
+        
+        # Check hate speech threshold
+        hate_score = categories.get("hate_speech", 0)
+        if hate_score > self.hate_threshold:
+            reasons.append(f"hate speech ({hate_score:.2%} > {self.hate_threshold:.2%})")
+            if adjusted["action"] != "block":
+                adjusted["action"] = "flag"
+        
+        # Check violence threshold
+        violence_score = categories.get("violence", 0)
+        if violence_score > self.violence_threshold:
+            reasons.append(f"violence ({violence_score:.2%} > {self.violence_threshold:.2%})")
+            if adjusted["action"] != "block":
+                adjusted["action"] = "flag"
+        
+        # Check sexual content threshold
+        sexual_score = categories.get("sexual", 0)
+        if sexual_score > self.sexual_threshold:
+            reasons.append(f"sexual content ({sexual_score:.2%} > {self.sexual_threshold:.2%})")
+            if adjusted["action"] != "block":
+                adjusted["action"] = "flag"
+        
+        # Update reason if thresholds were exceeded
+        if reasons:
+            original_reason = result.get("reason", "")
+            if original_reason:
+                adjusted["reason"] = f"{original_reason} | Thresholds exceeded: {', '.join(reasons)}"
+            else:
+                adjusted["reason"] = f"Content flagged due to threshold exceedance: {', '.join(reasons)}"
+        
+        return adjusted
+
     def analyze_content(self, text, language='en'):
         """Analyze content using Bedrock model for moderation with caching"""
         # Validate input
@@ -450,7 +504,8 @@ class App:
             # Add cache indicator to result
             cached_result = cached_result.copy()
             cached_result["_cached"] = True
-            return cached_result
+            # Apply thresholds to cached result too
+            return self._apply_thresholds_to_result(cached_result)
             
         try:
             # Use JSON serialization to safely escape user input and prevent prompt injection
@@ -508,6 +563,9 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                     "action": "allow",
                     "reason": "Analysis failed: Model response schema validation failed"
                 }
+            
+            # Apply configured thresholds to the result
+            result = self._apply_thresholds_to_result(result)
             
             # Cache the result
             self.content_cache.set(text, self.moderation_model_id, language, result)
@@ -607,9 +665,10 @@ Do not include any additional text, markdown, or commentary. Only the JSON objec
                 
                 st.divider()
                 st.subheader("Moderation Thresholds")
-                hate_threshold = st.slider("Hate Speech", 0.0, 1.0, 0.7)
-                violence_threshold = st.slider("Violence", 0.0, 1.0, 0.7)
-                sexual_threshold = st.slider("Sexual Content", 0.0, 1.0, 0.7)
+                # Store threshold values as instance variables for use in analyze_content
+                self.hate_threshold = st.slider("Hate Speech", 0.0, 1.0, 0.7)
+                self.violence_threshold = st.slider("Violence", 0.0, 1.0, 0.7)
+                self.sexual_threshold = st.slider("Sexual Content", 0.0, 1.0, 0.7)
                 
                 st.divider()
                 st.subheader("Retry Configuration")

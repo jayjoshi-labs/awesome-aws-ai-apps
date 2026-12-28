@@ -1,0 +1,22 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CloudFormation template for Real-Time Industrial Anomaly & Narrative System
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    Description: Environment name
+
+Resources:
+  # TODO: Define AWS resources for: kinesis, step_functions, ecs, bedrock, s3, sns
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/real-time-industrial-anomaly-&-narrative-system'
+      RetentionInDays: 7
+
+Outputs:
+  LogGroupName:
+    Description: CloudWatch Log Group
+    Value: !Ref AppLogGroup
