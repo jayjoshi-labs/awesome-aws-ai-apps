@@ -1077,13 +1077,23 @@ async def rate_limit_dependency(request: Request, api_key: Optional[str] = Secur
         )
 
 
+service = SentimentService()
+
+app = FastAPI(title="LiveStream Sentiment Pulse Analytics", version="1.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("ALLOWED_ORIGINS", "*").split(","),
+                   allow_methods=["*"], allow_headers=["*"])
+
+
 # Request size limit middleware
 @app.middleware("http")
 async def limit_request_size(request: Request, call_next):
     """Limit request body size to prevent DoS via large uploads."""
     content_length = request.headers.get("content-length")
     if content_length:
-        content_length = int(content_length)
+        try:
+            content_length = int(content_length)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
         # Limit to 20MB for frame uploads (base64 adds ~33% overhead)
         max_size = 20 * 1024 * 1024  # 20MB
         if content_length > max_size:
@@ -1092,13 +1102,6 @@ async def limit_request_size(request: Request, call_next):
                 content={"detail": f"Request body too large. Maximum size is {max_size} bytes."}
             )
     return await call_next(request)
-
-
-service = SentimentService()
-
-app = FastAPI(title="LiveStream Sentiment Pulse Analytics", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=os.getenv("ALLOWED_ORIGINS", "*").split(","),
-                   allow_methods=["*"], allow_headers=["*"])
 
 
 # ==================== Correlation ID Middleware ====================
