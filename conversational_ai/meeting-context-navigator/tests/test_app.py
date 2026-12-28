@@ -3,6 +3,8 @@ import sys
 from types import SimpleNamespace
 
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
+os.environ.setdefault("API_KEY", "test-key")
+HEADERS = {"x-api-key": "test-key"}
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -66,7 +68,7 @@ def test_ingest_and_query():
         config=config, search=search, db=db, processor=nav_app.TranscriptProcessor(config, claude))
     client = TestClient(nav_app.app)
 
-    resp = client.post("/meetings", json={
+    resp = client.post("/meetings", headers=HEADERS, json={
         "meeting_id": "m1", "title": "Q4 Budget", "date": "2024-01-15T14:00:00Z",
         "participants": ["Sarah"], "transcript": [
             {"timestamp": "00:01:30", "speaker": "Sarah", "text": "I propose a 20% increase."}]})
@@ -74,7 +76,7 @@ def test_ingest_and_query():
     assert db.actions[0].assignee == "Sarah" and db.actions[0].timestamp == 90.0
     assert db.decisions[0].impact == "high"
 
-    answer = client.post("/query", json={"query": "What did we decide on budget?"}).json()
+    answer = client.post("/query", headers=HEADERS, json={"query": "What did we decide on budget?"}).json()
     assert answer["confidence"] == 0.9
     assert "20%" in answer["answer"] and answer["sources"][0]["meeting_id"] == "m1"
     assert all(c["model"] == nav_app.BEDROCK_MODEL_ID for c in fake.calls)
@@ -83,3 +85,8 @@ def test_ingest_and_query():
 def test_parse_timestamp():
     assert nav_app._parse_timestamp("01:00:05") == 3605
     assert nav_app._parse_timestamp(12) == 12.0
+
+
+def test_rejects_missing_api_key():
+    client = TestClient(nav_app.app)
+    assert client.post("/query", json={"query": "anything here"}).status_code == 401
