@@ -2,6 +2,7 @@ import json
 import os
 import uuid
 import logging
+import hashlib
 from datetime import datetime, timezone
 from typing import Any
 
@@ -20,40 +21,17 @@ _sqs = None
 _s3 = None
 _ses = None
 
-
-def _bedrock_client():
-    global _bedrock
-    if _bedrock is None:
-        _bedrock = boto3.client("bedrock-runtime", region_name=os.environ["AWS_REGION"])
-    return _bedrock
-
-
-def _dynamodb_resource():
-    global _dynamodb
-    if _dynamodb is None:
-        _dynamodb = boto3.resource("dynamodb", region_name=os.environ["AWS_REGION"])
-    return _dynamodb
+# ── Analysis cache ──────────────────────────────────────────────────────────
+# In-memory cache to avoid redundant Bedrock calls for identical reviews.
+# Keyed by a hash of product_name + review_text. Cache persists within a
+# Lambda container reuse window, reducing invocation costs.
+_analysis_cache: dict[str, dict] = {}
+_analysis_cache_maxsize = 200
 
 
-def _sqs_client():
-    global _sqs
-    if _sqs is None:
-        _sqs = boto3.client("sqs", region_name=os.environ["AWS_REGION"])
-    return _sqs
-
-
-def _s3_client():
-    global _s3
-    if _s3 is None:
-        _s3 = boto3.client("s3", region_name=os.environ["AWS_REGION"])
-    return _s3
-
-
-def _ses_client():
-    global _ses
-    if _ses is None:
-        _ses = boto3.client("ses", region_name=os.environ["AWS_REGION"])
-    return _ses
+def _cache_key(review_text: str, product_name: str) -> str:
+    """Generate a stable hash key for the analysis cache."""
+    return hashlib.sha256(f"{product_name}|{review_text}".encode()).hexdigest()
 
 
 # ── Config ───────────────────────────────────────────────────────────────────
@@ -101,6 +79,12 @@ def analyse_review(review_text: str, product_name: str) -> dict:
       - praise  (list of positive highlights, empty if none)
       - summary (1-sentence plain-English summary)
     """
+    # Check cache first — avoids costly Bedrock call for duplicate reviews
+    key = _cache_key(review_text, product_name)
+    if key in _analysis_cache:
+        logger.info("Cache hit for product %s", product_name)
+        return _analysis_cache[key]
+
     prompt = f"""You are a product feedback analyst. Analyse this customer review for "{product_name}" and respond ONLY with valid JSON matching the schema below. Do not add markdown fences.
 
 Schema:
@@ -118,11 +102,11 @@ Review:
 
     raw = invoke_claude(prompt, max_tokens=512)
     try:
-        return json.loads(raw)
+        result = json.loads(raw)
     except json.JSONDecodeError:
         logger.warning("Claude returned non-JSON; attempting extraction")
         # Fallback: return a minimal structure
-        return {
+        result = {
             "sentiment": "neutral",
             "star_rating": 3,
             "themes": [],
@@ -130,6 +114,12 @@ Review:
             "praise": [],
             "summary": review_text[:200],
         }
+
+    # Store in cache (FIFO eviction when maxsize reached)
+    if len(_analysis_cache) >= _analysis_cache_maxsize:
+        _analysis_cache.popitem(last=False)
+    _analysis_cache[key] = result
+    return result
 
 
 def generate_product_summary(product_name: str, analyses: list[dict]) -> dict:

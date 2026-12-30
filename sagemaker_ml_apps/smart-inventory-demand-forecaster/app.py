@@ -373,6 +373,33 @@ def sanitize_string(value: str, max_length: int = 1000) -> str:
     return sanitized.strip()
 
 
+def validate_identifier(value: str, max_length: int = 128) -> str:
+    """Validate that an identifier contains only alphanumeric characters and underscores.
+    
+    Prevents path traversal and injection attacks in S3 keys, OpenSearch indices,
+    and other system identifiers. Raises ValueError if the identifier contains
+    disallowed characters (anything other than [a-zA-Z0-9_]).
+    
+    Args:
+        value: The identifier string to validate
+        max_length: Maximum allowed length for the identifier
+        
+    Returns:
+        The validated and truncated identifier string
+        
+    Raises:
+        ValueError: If the identifier contains disallowed characters or exceeds max_length
+    """
+    if not isinstance(value, str):
+        raise ValueError("Identifier must be a string")
+    
+    value = value[:max_length]
+    if not re.match(r'^[a-zA-Z0-9_]+$', value):
+        raise ValueError(f"Invalid identifier format: {value}. Only alphanumeric characters and underscores are allowed.")
+    
+    return value
+
+
 def validate_and_sanitize_document(document: Dict[str, Any], allowed_fields: Optional[List[str]] = None) -> Dict[str, Any]:
     """Validate and sanitize document content before indexing."""
     if not isinstance(document, dict):
@@ -636,7 +663,9 @@ def make_forecast(df: pd.DataFrame, horizon: int) -> Tuple[pd.DataFrame, str]:
     method = 'sagemaker-deepar' if SAGEMAKER_ENDPOINT_NAME else 'exponential-smoothing'
     
     # Check cache first
-    cached = forecast_cache.get(df.attrs.get('product_id', ''), df.attrs.get('warehouse_id', ''), 
+    product_id = getattr(df, 'attrs', {}).get('product_id', '') if hasattr(df, 'attrs') else ''
+    warehouse_id = getattr(df, 'attrs', {}).get('warehouse_id', '') if hasattr(df, 'attrs') else ''
+    cached = forecast_cache.get(product_id, warehouse_id, 
                                  horizon, df, method)
     if cached is not None:
         return cached, method + '-cached'
@@ -651,7 +680,7 @@ def make_forecast(df: pd.DataFrame, horizon: int) -> Tuple[pd.DataFrame, str]:
         actual_method = 'exponential-smoothing'
     
     # Cache the result
-    forecast_cache.set(df.attrs.get('product_id', ''), df.attrs.get('warehouse_id', ''), 
+    forecast_cache.set(product_id, warehouse_id, 
                        horizon, df, actual_method, result)
     
     return result, actual_method
@@ -747,14 +776,17 @@ class InsightsRequest(ReorderRequest):
 
 def _load_or_404(product_id: str, warehouse_id: str) -> pd.DataFrame:
     try:
-        df = load_historical_data(sanitize_string(product_id, 128), sanitize_string(warehouse_id, 128))
+        product_id = validate_identifier(product_id, 128)
+        warehouse_id = validate_identifier(warehouse_id, 128)
+        df = load_historical_data(product_id, warehouse_id)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     if df.empty:
         raise HTTPException(status_code=404, detail="No historical data for this product/warehouse")
-    # Attach metadata for cache key generation
-    df.attrs['product_id'] = product_id
-    df.attrs['warehouse_id'] = warehouse_id
+    # Attach metadata for cache key generation (safe for pandas < 1.5)
+    if hasattr(df, 'attrs'):
+        df.attrs['product_id'] = product_id
+        df.attrs['warehouse_id'] = warehouse_id
     return df
 
 
