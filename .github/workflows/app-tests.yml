@@ -18,6 +18,7 @@ jobs:
           - serverless_ai_apps/smart-invoice-intelligence-platform
           - conversational_ai/meeting-context-navigator
           - sagemaker_ml_apps/smart-inventory-demand-forecaster
+          - serverless_ai_apps/real-time-industrial-anomaly-narrative-system
     defaults:
       run:
         working-directory: ${{ matrix.app }}
