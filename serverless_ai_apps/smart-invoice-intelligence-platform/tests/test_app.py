@@ -4,6 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
+os.environ.setdefault("JWT_SECRET", "test-only-secret")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import app as invoice_app  # noqa: E402
