@@ -348,14 +348,20 @@ def match_purchase_order(invoice: InvoiceData) -> List[str]:
 
 
 def detect_duplicate(invoice: InvoiceData) -> bool:
+    # A paginated scan works on any table; a query would need an index on invoice_number.
+    kwargs = {
+        'FilterExpression': 'invoice_number = :n AND vendor_name = :v',
+        'ExpressionAttributeValues': {':n': invoice.invoice_number, ':v': invoice.vendor_name},
+        'ProjectionExpression': 'invoiceId',
+    }
     try:
-        resp = invoices_table.query(
-            IndexName='invoice_number_vendor_name_idx',
-            KeyConditionExpression='invoice_number = :n',
-            FilterExpression='vendor_name = :v',
-            ExpressionAttributeValues={':n': invoice.invoice_number, ':v': invoice.vendor_name},
-        )
-        return any(i['invoiceId'] != invoice.invoice_id for i in resp.get('Items', []))
+        while True:
+            resp = invoices_table.scan(**kwargs)
+            if any(i['invoiceId'] != invoice.invoice_id for i in resp.get('Items', [])):
+                return True
+            if not resp.get('LastEvaluatedKey'):
+                return False
+            kwargs['ExclusiveStartKey'] = resp['LastEvaluatedKey']
     except ClientError as e:
         logger.warning(f"Duplicate check failed: {e}")
         return False
