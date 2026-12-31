@@ -1,0 +1,247 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Real-Time Industrial Anomaly & Narrative System
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Email address for alerts. Leave empty to add subscriptions later.
+  BedrockModelId:
+    Type: String
+    Default: global.anthropic.claude-sonnet-5-6
+    Description: Bedrock inference profile or model ID of an Anthropic model.
+  SensorLimits:
+    Type: String
+    Default: '{"temperature": [10, 80], "vibration": [0, 5], "pressure": [90, 115]}'
+    Description: Normal range per metric, as JSON.
+  AlertWindowSeconds:
+    Type: Number
+    Default: 600
+    MinValue: 1
+    Description: Each sensor raises at most one alert per window of this length.
+  ShardCount:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: Kinesis shards. One handles 1,000 readings or 1 MB per second.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Resources:
+  SensorStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      ShardCount: !Ref ShardCount
+
+  # Kept when the stack is deleted, so incident reports are not lost.
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  DetectRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: detect
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:DescribeStreamSummary
+                  - kinesis:GetRecords
+                  - kinesis:GetShardIterator
+                  - kinesis:ListShards
+                Resource: !GetAtt SensorStream.Arn
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref IncidentWorkflow
+
+  DetectFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Scores sensor readings and starts an incident workflow for anomalies
+      Runtime: python3.12
+      Handler: app.detect_handler
+      Code: ../../app.py
+      Role: !GetAtt DetectRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref IncidentWorkflow
+          SENSOR_LIMITS: !Ref SensorLimits
+          ALERT_WINDOW_SECONDS: !Ref AlertWindowSeconds
+
+  DetectTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt SensorStream.Arn
+      FunctionName: !Ref DetectFunction
+      StartingPosition: TRIM_HORIZON
+      BatchSize: 100
+      MaximumBatchingWindowInSeconds: 1
+      MaximumRetryAttempts: 5
+      BisectBatchOnFunctionError: true
+
+  NarrateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: narrate
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.*
+                  - !Sub arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*
+
+  NarrateFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Writes the incident narrative with Claude on Amazon Bedrock
+      Runtime: python3.12
+      Handler: app.narrate_handler
+      Code: ../../app.py
+      Role: !GetAtt NarrateRole.Arn
+      Timeout: 120
+      MemorySize: 256
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+
+  WorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: workflow
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt NarrateFunction.Arn
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${ReportsBucket.Arn}/reports/*
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  IncidentWorkflow:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      RoleArn: !GetAtt WorkflowRole.Arn
+      DefinitionSubstitutions:
+        NarrateFunctionArn: !GetAtt NarrateFunction.Arn
+        ReportsBucket: !Ref ReportsBucket
+        AlertTopicArn: !Ref AlertTopic
+      Definition:
+        StartAt: WriteNarrative
+        States:
+          # If Bedrock keeps failing, the plain summary from the detector is sent instead.
+          WriteNarrative:
+            Type: Task
+            Resource: ${NarrateFunctionArn}
+            ResultPath: $.narrative
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 5
+                BackoffRate: 2
+                MaxAttempts: 3
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.narrative_error
+                Next: StoreReport
+            Next: StoreReport
+          # A storage problem must not stop the alert.
+          StoreReport:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:s3:putObject
+            Parameters:
+              Bucket: ${ReportsBucket}
+              Key.$: States.Format('reports/{}.json', $$.Execution.Name)
+              ContentType: application/json
+              Body.$: $
+            ResultPath: null
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 3
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.storage_error
+                Next: SendAlert
+            Next: SendAlert
+          SendAlert:
+            Type: Task
+            Resource: arn:aws:states:::sns:publish
+            Parameters:
+              TopicArn: ${AlertTopicArn}
+              Subject.$: $.subject
+              Message.$: $.narrative
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 3
+            End: true
+
+Outputs:
+  StreamName:
+    Description: Send sensor readings here (KINESIS_STREAM_NAME)
+    Value: !Ref SensorStream
+  ReportsBucketName:
+    Description: Incident reports (REPORTS_BUCKET)
+    Value: !Ref ReportsBucket
+  AlertTopicArn:
+    Description: Subscribe email, SMS or chat tools here
+    Value: !Ref AlertTopic
+  WorkflowArn:
+    Description: Incident state machine
+    Value: !Ref IncidentWorkflow

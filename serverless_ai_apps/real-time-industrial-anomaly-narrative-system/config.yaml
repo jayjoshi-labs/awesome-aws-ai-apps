@@ -2,12 +2,11 @@ app_name: Real-Time Industrial Anomaly & Narrative System
 aws_region: us-east-1
 aws_services:
 - kinesis
+- lambda
 - step_functions
-- ecs
 - bedrock
 - s3
 - sns
 llm_config:
-  max_tokens: 2048
-  model: anthropic.claude-3-sonnet-20240229-v1:0
-  temperature: 0.7
+  max_tokens: 4000
+  model: global.anthropic.claude-sonnet-5-6
