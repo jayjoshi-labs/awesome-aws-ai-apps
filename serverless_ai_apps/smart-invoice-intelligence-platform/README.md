@@ -85,6 +85,9 @@ Create a `.env` file in the project root with the following variables:
 AWS_REGION=us-east-1
 AWS_ACCOUNT_ID=your-account-id
 
+# Auth (required, the app will not start without it: openssl rand -hex 32)
+JWT_SECRET=
+
 # S3 Buckets
 INVOICE_BUCKET_NAME=smart-invoice-uploads
 PROCESSED_BUCKET_NAME=smart-invoice-processed

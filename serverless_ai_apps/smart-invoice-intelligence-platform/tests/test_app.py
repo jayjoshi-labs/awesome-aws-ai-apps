@@ -4,6 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
+os.environ.setdefault("JWT_SECRET", "test-only-secret")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import app as invoice_app  # noqa: E402
@@ -52,3 +53,26 @@ def test_upload_requires_auth():
     client = TestClient(invoice_app.app)
     assert client.get("/health").status_code == 200
     assert client.post("/invoices/upload").status_code in (401, 403)
+
+
+def test_detect_duplicate_reads_every_page(monkeypatch):
+    pages = [{"Items": [], "LastEvaluatedKey": {"invoiceId": "a"}}, {"Items": [{"invoiceId": "old"}]}]
+    calls = []
+
+    def scan(**kwargs):
+        calls.append(dict(kwargs))
+        return pages[len(calls) - 1]
+
+    monkeypatch.setattr(invoice_app, "invoices_table", SimpleNamespace(scan=scan))
+    invoice = SimpleNamespace(invoice_id="new", invoice_number="INV-1", vendor_name="Acme")
+
+    assert invoice_app.detect_duplicate(invoice)
+    assert calls[1]["ExclusiveStartKey"] == {"invoiceId": "a"}
+
+
+def test_detect_duplicate_ignores_the_invoice_itself(monkeypatch):
+    table = SimpleNamespace(scan=lambda **k: {"Items": [{"invoiceId": "new"}]})
+    monkeypatch.setattr(invoice_app, "invoices_table", table)
+    invoice = SimpleNamespace(invoice_id="new", invoice_number="INV-1", vendor_name="Acme")
+
+    assert not invoice_app.detect_duplicate(invoice)
