@@ -747,6 +747,32 @@ BEDROCK_RATE_LIMIT_WINDOW = int(os.getenv("BEDROCK_RATE_LIMIT_WINDOW", "60"))
 MAX_IMAGE_BASE64_LENGTH = int(os.getenv("MAX_IMAGE_BASE64_LENGTH", "15000000"))  # ~11MB decoded
 MAX_IMAGE_DIMENSION = int(os.getenv("MAX_IMAGE_DIMENSION", "4096"))  # max width/height in pixels
 
+# Rekognition emotion score configuration (configurable via environment variables)
+# These map Rekognition emotion types to sentiment scores [-1.0, 1.0]
+# Override any individual score with: REKOGNITION_HAPPY_SCORE, REKOGNITION_CALM_SCORE, etc.
+_REKOGNITION_DEFAULT_SCORES = {
+    "HAPPY": 1.0,
+    "CALM": 0.3,
+    "SURPRISED": 0.2,
+    "CONFUSED": -0.3,
+    "SAD": -0.7,
+    "ANGRY": -0.9,
+    "DISGUSTED": -0.9,
+    "FEAR": -0.6,
+}
+REKOGNITION_EMOTION_SCORES: Dict[str, float] = {}
+for emotion, default_score in _REKOGNITION_DEFAULT_SCORES.items():
+    env_var = f"REKOGNITION_{emotion}_SCORE"
+    score_str = os.getenv(env_var)
+    if score_str is not None:
+        try:
+            REKOGNITION_EMOTION_SCORES[emotion] = float(score_str)
+        except ValueError:
+            logger.warning(f"Invalid {env_var} value, using default {default_score}")
+            REKOGNITION_EMOTION_SCORES[emotion] = default_score
+    else:
+        REKOGNITION_EMOTION_SCORES[emotion] = default_score
+
 
 # ==================== Rate Limiter Instances ====================
 # Global rate limiter for API endpoints
@@ -883,8 +909,11 @@ def score_face_emotions(face_details: List[Dict[str, Any]]) -> Dict[str, Any]:
         if not emotions:
             continue
         weight_sum = sum(e["Confidence"] for e in emotions) or 1.0
-        face_scores.append(sum(REKOGNITION_EMOTION_SCORES.get(e["Type"], 0.0) * e["Confidence"]
-                               for e in emotions) / weight_sum)
+        # Use configurable emotion scores from environment variables
+        emotion_scores = REKOGNITION_EMOTION_SCORES
+        face_score = sum(emotion_scores.get(e["Type"], 0.0) * e["Confidence"]
+                         for e in emotions) / weight_sum
+        face_scores.append(face_score)
         for e in emotions:
             totals[e["Type"]] = totals.get(e["Type"], 0.0) + e["Confidence"]
     score = sum(face_scores) / len(face_scores) if face_scores else 0.0

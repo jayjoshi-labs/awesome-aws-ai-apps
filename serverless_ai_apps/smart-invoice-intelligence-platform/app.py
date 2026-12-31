@@ -20,7 +20,7 @@ from jose import JWTError, jwt
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format='%(asctime)s - %(name)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
 
@@ -34,11 +34,14 @@ DYNAMODB_AUDIT_TABLE = os.getenv('DYNAMODB_AUDIT_TABLE', 'audit_trail')
 SNS_TOPIC_ARN = os.getenv('SNS_TOPIC_ARN', '')
 COGNITO_USER_POOL_ID = os.getenv('COGNITO_USER_POOL_ID', '')
 COGNITO_CLIENT_ID = os.getenv('COGNITO_CLIENT_ID', '')
-JWT_SECRET = os.getenv('JWT_SECRET', 'your-secret-key')
+JWT_SECRET = os.getenv('JWT_SECRET')
+if not JWT_SECRET:
+    raise ValueError('JWT_SECRET must be set')
 JWT_ALGORITHM = os.getenv('JWT_ALGORITHM', 'HS256')
 SAGEMAKER_ENDPOINT = os.getenv('SAGEMAKER_ENDPOINT', 'invoice-anomaly-detector')
 EXCHANGE_RATE_API_KEY = os.getenv('EXCHANGE_RATE_API_KEY', '')
 WEBHOOK_URLS = os.getenv('WEBHOOK_URLS', '').split(',')
+CORS_ALLOWED_ORIGINS = os.getenv('CORS_ALLOWED_ORIGINS', 'https://your-domain.com').split(',')
 
 # Initialize AWS clients
 s3_client = boto3.client('s3', region_name=AWS_REGION)
@@ -66,7 +69,7 @@ app = FastAPI(
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -346,10 +349,11 @@ def match_purchase_order(invoice: InvoiceData) -> List[str]:
 
 def detect_duplicate(invoice: InvoiceData) -> bool:
     try:
-        resp = invoices_table.scan(
-            FilterExpression='invoice_number = :n AND vendor_name = :v',
+        resp = invoices_table.query(
+            IndexName='invoice_number_vendor_name_idx',
+            KeyConditionExpression='invoice_number = :n',
+            FilterExpression='vendor_name = :v',
             ExpressionAttributeValues={':n': invoice.invoice_number, ':v': invoice.vendor_name},
-            ProjectionExpression='invoiceId',
         )
         return any(i['invoiceId'] != invoice.invoice_id for i in resp.get('Items', []))
     except ClientError as e:
@@ -558,7 +562,18 @@ def create_purchase_order(po: PurchaseOrder, user: Dict[str, Any] = Depends(veri
 
 @app.post("/analytics")
 def invoice_analytics(query: AnalyticsQuery, user: Dict[str, Any] = Depends(verify_token)):
-    items = [_from_dynamo(i) for i in invoices_table.scan().get('Items', [])]
+    items = []
+    last_evaluated_key = None
+    while True:
+        scan_kwargs = {'Limit': 100}
+        if last_evaluated_key:
+            scan_kwargs['ExclusiveStartKey'] = last_evaluated_key
+        resp = invoices_table.scan(**scan_kwargs)
+        items.extend(resp.get('Items', []))
+        last_evaluated_key = resp.get('LastEvaluatedKey')
+        if not last_evaluated_key:
+            break
+    items = [_from_dynamo(i) for i in items]
     selected = [i for i in items
                 if query.start_date <= str(i.get('invoice_date', '')) <= query.end_date
                 and (not query.vendor_id or i.get('vendorId') == query.vendor_id)
