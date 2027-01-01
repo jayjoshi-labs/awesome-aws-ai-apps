@@ -27,7 +27,7 @@ from scipy import stats
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format='%(asctime)s - %(name)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
 
@@ -39,11 +39,13 @@ SAGEMAKER_ROLE_ARN = os.getenv('SAGEMAKER_ROLE_ARN', '')
 API_GATEWAY_URL = os.getenv('API_GATEWAY_URL', '')
 EVENTBRIDGE_BUS_NAME = os.getenv('EVENTBRIDGE_BUS_NAME', 'inventory-events')
 CLOUDWATCH_NAMESPACE = os.getenv('CLOUDWATCH_NAMESPACE', 'InventoryForecaster')
-ALLOWED_ORIGINS = os.getenv('ALLOWED_ORIGINS', '').split(',') if os.getenv('ALLOWED_ORIGINS') else []
+ALLOWED_ORIGINS = [o.strip() for o in os.getenv('ALLOWED_ORIGINS', '').split(',') if o.strip()]
 
 # Forecast cache configuration
 FORECAST_CACHE_TTL_SECONDS = int(os.getenv('FORECAST_CACHE_TTL_SECONDS', '3600'))  # 1 hour default
 FORECAST_CACHE_MAX_SIZE = int(os.getenv('FORECAST_CACHE_MAX_SIZE', '500'))
+INSIGHTS_CACHE_TTL_SECONDS = int(os.getenv('INSIGHTS_CACHE_TTL_SECONDS', '300'))
+INSIGHTS_CACHE_MAX_SIZE = int(os.getenv('INSIGHTS_CACHE_MAX_SIZE', '200'))
 
 # Boto3 configuration with connection pooling and retries
 BOTO3_CONFIG = Config(
@@ -196,7 +198,96 @@ class ForecastCache:
 forecast_cache = ForecastCache(ttl_seconds=FORECAST_CACHE_TTL_SECONDS, max_size=FORECAST_CACHE_MAX_SIZE)
 
 
-# Initialize FastAPI app
+# Insights cache for LLM output
+class InsightsCache:
+    """Thread-safe TTL cache for LLM insights output, keyed by product/warehouse/horizon."""
+    
+    def __init__(self, ttl_seconds: int = 300, max_size: int = 200):
+        self._cache: Dict[str, Tuple[str, float]] = {}  # key -> (narrative, expiry_timestamp)
+        self._ttl = ttl_seconds
+        self._max_size = max_size
+        self._lock = threading.RLock()
+        self._hits = 0
+        self._misses = 0
+    
+    def _make_key(self, product_id: str, warehouse_id: str, horizon: int) -> str:
+        """Create a cache key from insights parameters."""
+        raw = f"{product_id}|{warehouse_id}|{horizon}"
+        return hashlib.sha256(raw.encode()).hexdigest()[:32]
+    
+    def get(self, product_id: str, warehouse_id: str, horizon: int) -> Optional[str]:
+        """Retrieve cached insights if valid."""
+        key = self._make_key(product_id, warehouse_id, horizon)
+        
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            
+            value, expiry = entry
+            if time.time() > expiry:
+                del self._cache[key]
+                self._misses += 1
+                return None
+            
+            self._hits += 1
+            return value
+    
+    def set(self, product_id: str, warehouse_id: str, horizon: int, narrative: str) -> None:
+        """Store insights in cache."""
+        key = self._make_key(product_id, warehouse_id, horizon)
+        
+        with self._lock:
+            # Evict expired entries if cache is full
+            if len(self._cache) >= self._max_size:
+                self._evict_expired()
+                # If still full, remove oldest entry
+                if len(self._cache) >= self._max_size:
+                    oldest_key = min(self._cache.keys(), key=lambda k: self._cache[k][1])
+                    del self._cache[oldest_key]
+            
+            expiry = time.time() + self._ttl
+            self._cache[key] = (narrative, expiry)
+            logger.info(f"Insights cached for {product_id}/{warehouse_id} (horizon={horizon}, ttl={self._ttl}s)")
+    
+    def _evict_expired(self) -> None:
+        """Remove all expired entries."""
+        now = time.time()
+        expired_keys = [k for k, (_, exp) in self._cache.items() if exp <= now]
+        for k in expired_keys:
+            del self._cache[k]
+    
+    def get_stats(self) -> Dict[str, Any]:
+        """Return cache statistics."""
+        with self._lock:
+            total = self._hits + self._misses
+            hit_rate = self._hits / total if total > 0 else 0.0
+            return {
+                'size': len(self._cache),
+                'max_size': self._max_size,
+                'hits': self._hits,
+                'misses': self._misses,
+                'hit_rate': round(hit_rate, 3),
+                'ttl_seconds': self._ttl
+            }
+    
+    def clear(self) -> None:
+        """Clear all cache entries."""
+        with self._lock:
+            self._cache.clear()
+            self._hits = 0
+            self._misses = 0
+
+
+# Initialize insights cache
+insights_cache = InsightsCache(
+    ttl_seconds=INSIGHTS_CACHE_TTL_SECONDS,
+    max_size=INSIGHTS_CACHE_MAX_SIZE
+)
+
+
+# ==================== FastAPI app ====================
 app = FastAPI(
     title="Smart Inventory Demand Forecaster",
     description="AI-powered inventory management and demand forecasting system",
@@ -206,14 +297,14 @@ app = FastAPI(
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS if ALLOWED_ORIGINS else ["http://localhost:3000"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# Pydantic models
+# ==================== Pydantic models ====================
 class AlertSeverity(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
@@ -268,7 +359,7 @@ class AnomalyDetection(BaseModel):
     is_anomaly: bool
 
 
-# OpenSearch client initialization
+# ==================== OpenSearch client initialization ====================
 def get_opensearch_client() -> Optional[OpenSearch]:
     """Initialize and return OpenSearch client with AWS authentication."""
     if not OPENSEARCH_ENDPOINT:
@@ -317,7 +408,7 @@ def get_opensearch_client() -> Optional[OpenSearch]:
 opensearch_client = get_opensearch_client()
 
 
-# Utility functions
+# ==================== Utility functions ====================
 def publish_cloudwatch_metric(metric_name: str, value: float, unit: str = 'Count', 
                               dimensions: Optional[List[Dict]] = None):
     """Publish custom metrics to CloudWatch."""
@@ -358,15 +449,10 @@ def publish_event(detail_type: str, detail: Dict[str, Any]):
 
 
 def sanitize_string(value: str, max_length: int = 1000) -> str:
-    """Sanitize string values by removing control characters and limiting length.
-    
-    Note: This function does NOT perform XSS filtering. XSS prevention must be
-    handled at render time with context-aware output encoding (HTML, JS, CSS, URL, etc.).
-    """
+    """Sanitize string values by removing control characters and limiting length."""
     if not isinstance(value, str):
         return str(value)
     
-    # Remove control characters and limit length
     sanitized = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', value)
     sanitized = sanitized[:max_length]
     
@@ -374,22 +460,7 @@ def sanitize_string(value: str, max_length: int = 1000) -> str:
 
 
 def validate_identifier(value: str, max_length: int = 128) -> str:
-    """Validate that an identifier contains only alphanumeric characters and underscores.
-    
-    Prevents path traversal and injection attacks in S3 keys, OpenSearch indices,
-    and other system identifiers. Raises ValueError if the identifier contains
-    disallowed characters (anything other than [a-zA-Z0-9_]).
-    
-    Args:
-        value: The identifier string to validate
-        max_length: Maximum allowed length for the identifier
-        
-    Returns:
-        The validated and truncated identifier string
-        
-    Raises:
-        ValueError: If the identifier contains disallowed characters or exceeds max_length
-    """
+    """Validate that an identifier contains only alphanumeric characters and underscores."""
     if not isinstance(value, str):
         raise ValueError("Identifier must be a string")
     
@@ -407,30 +478,24 @@ def validate_and_sanitize_document(document: Dict[str, Any], allowed_fields: Opt
     
     sanitized_doc = {}
     
-    # Define allowed field types and their validators
     allowed_types = (str, int, float, bool, datetime, type(None))
     
     for key, value in document.items():
-        # Sanitize key
         sanitized_key = sanitize_string(str(key), max_length=255)
         
-        # Skip if key is empty after sanitization
         if not sanitized_key:
             logger.warning(f"Skipping invalid key: {key}")
             continue
         
-        # Check if field is allowed (if whitelist provided)
         if allowed_fields and sanitized_key not in allowed_fields:
             logger.warning(f"Skipping non-whitelisted field: {sanitized_key}")
             continue
         
-        # Sanitize value based on type
         if value is None:
             sanitized_doc[sanitized_key] = None
         elif isinstance(value, bool):
             sanitized_doc[sanitized_key] = value
         elif isinstance(value, (int, float)):
-            # Validate numeric ranges
             if isinstance(value, float) and (np.isnan(value) or np.isinf(value)):
                 logger.warning(f"Skipping invalid numeric value for {sanitized_key}")
                 continue
@@ -440,9 +505,8 @@ def validate_and_sanitize_document(document: Dict[str, Any], allowed_fields: Opt
         elif isinstance(value, datetime):
             sanitized_doc[sanitized_key] = value.isoformat()
         elif isinstance(value, (list, tuple)):
-            # Recursively sanitize list items
             sanitized_list = []
-            for item in value[:100]:  # Limit list size
+            for item in value[:100]:
                 if isinstance(item, dict):
                     sanitized_list.append(validate_and_sanitize_document(item))
                 elif isinstance(item, allowed_types):
@@ -452,10 +516,8 @@ def validate_and_sanitize_document(document: Dict[str, Any], allowed_fields: Opt
                         sanitized_list.append(item)
             sanitized_doc[sanitized_key] = sanitized_list
         elif isinstance(value, dict):
-            # Recursively sanitize nested dictionaries
             sanitized_doc[sanitized_key] = validate_and_sanitize_document(value)
         else:
-            # Convert other types to string and sanitize
             sanitized_doc[sanitized_key] = sanitize_string(str(value))
     
     return sanitized_doc
@@ -468,15 +530,12 @@ def store_in_opensearch(index: str, document: Dict[str, Any], doc_id: Optional[s
         return
     
     try:
-        # Validate and sanitize the document
         sanitized_document = validate_and_sanitize_document(document)
         
-        # Sanitize index name
         sanitized_index = re.sub(r'[^a-z0-9_\-]', '', index.lower())
         if not sanitized_index:
             raise ValueError("Invalid index name")
         
-        # Sanitize doc_id if provided
         if doc_id:
             sanitized_doc_id = sanitize_string(str(doc_id), max_length=512)
             opensearch_client.index(index=sanitized_index, body=sanitized_document, id=sanitized_doc_id)
@@ -496,7 +555,6 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
         key = f"historical_data/{warehouse_id}/{product_id}.csv"
         obj = get_s3_client().get_object(Bucket=S3_BUCKET, Key=key)
         
-        # Define expected schema
         expected_columns = ['date', 'demand', 'price', 'promotions']
         expected_dtypes = {
             'demand': 'float64',
@@ -505,7 +563,6 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
         }
         
         try:
-            # Read CSV with error handling - use 'warn' to log bad lines, fallback to 'skip' for older pandas
             try:
                 df = pd.read_csv(
                     obj['Body'],
@@ -514,8 +571,7 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
                     encoding='utf-8'
                 )
             except TypeError:
-                # Older pandas version doesn't support 'warn'
-                logger.warning("Pandas version does not support on_bad_lines='warn', falling back to 'skip'. Bad lines will be skipped without individual warnings.")
+                logger.warning("Pandas version does not support on_bad_lines='warn', falling back to 'skip'.")
                 df = pd.read_csv(
                     obj['Body'],
                     parse_dates=['date'],
@@ -523,21 +579,17 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
                     encoding='utf-8'
                 )
             
-            # Log number of rows read
             logger.info(f"Read {len(df)} rows from historical data for {product_id} in {warehouse_id}")
             
-            # Validate row count against expected minimum (at least 10 rows for meaningful analysis)
             MIN_EXPECTED_ROWS = 10
             if len(df) < MIN_EXPECTED_ROWS:
-                logger.warning(f"Only {len(df)} rows found for {product_id} in {warehouse_id}, expected at least {MIN_EXPECTED_ROWS}. This may indicate data quality issues.")
+                logger.warning(f"Only {len(df)} rows found for {product_id} in {warehouse_id}, expected at least {MIN_EXPECTED_ROWS}.")
             
-            # Validate required columns exist
             missing_columns = set(expected_columns) - set(df.columns)
             if missing_columns:
                 logger.error(f"Missing required columns: {missing_columns}")
                 raise ValueError(f"CSV missing required columns: {missing_columns}")
             
-            # Validate and convert data types
             for col, dtype in expected_dtypes.items():
                 if col in df.columns:
                     try:
@@ -546,7 +598,6 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
                         logger.error(f"Failed to convert column {col} to numeric: {str(e)}")
                         raise ValueError(f"Invalid data type in column {col}")
             
-            # Validate date column
             if not pd.api.types.is_datetime64_any_dtype(df['date']):
                 try:
                     df['date'] = pd.to_datetime(df['date'], errors='coerce')
@@ -554,14 +605,12 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
                     logger.error(f"Failed to parse date column: {str(e)}")
                     raise ValueError("Invalid date format in CSV")
             
-            # Remove rows with invalid data
             initial_rows = len(df)
             df = df.dropna(subset=['date', 'demand'])
             dropped_rows = initial_rows - len(df)
             if dropped_rows > 0:
                 logger.warning(f"Dropped {dropped_rows} rows with invalid data")
             
-            # Validate data ranges
             if (df['demand'] < 0).any():
                 logger.warning("Negative demand values found, setting to 0")
                 df.loc[df['demand'] < 0, 'demand'] = 0
@@ -570,7 +619,6 @@ def load_historical_data(product_id: str, warehouse_id: str, days: int = 365) ->
                 logger.warning("Negative price values found, setting to 0")
                 df.loc[df['price'] < 0, 'price'] = 0
             
-            # Filter to requested time period
             cutoff_date = datetime.utcnow() - timedelta(days=days)
             df = df[df['date'] >= cutoff_date]
             
@@ -612,10 +660,10 @@ def statistical_forecast(df: pd.DataFrame, horizon: int, confidence: float = CON
     if len(series) < MIN_HISTORICAL_DAYS:
         raise ValueError(f"Need at least {MIN_HISTORICAL_DAYS} days of history, got {len(series)}")
     level = series.ewm(alpha=0.3, adjust=False).mean().iloc[-1]
-    overall = series.mean() or 1.0
+    overall = series.mean() if series.mean() != 0 else 1.0
     weekday_factor = (series.groupby(series.index.dayofweek).mean() / overall).reindex(range(7)).fillna(1.0)
-    # Use cached residual standard deviation
-    residual_std = _cached_residual_std(tuple(series.values))
+    series_tuple = tuple(0.0 if np.isnan(x) or np.isinf(x) else x for x in series.values)
+    residual_std = _cached_residual_std(series_tuple)
     z = float(stats.norm.ppf(0.5 + confidence / 2))
     dates = pd.date_range(series.index[-1] + timedelta(days=1), periods=horizon, freq='D')
     mean = np.array([level * weekday_factor[d.dayofweek] for d in dates])
@@ -642,7 +690,6 @@ def sagemaker_forecast(df: pd.DataFrame, horizon: int) -> Optional[pd.DataFrame]
         logger.warning(f"SageMaker forecast failed, falling back to statistical model: {e}")
         return None
     
-    # Validate response structure before accessing keys
     if 'quantiles' not in pred:
         logger.warning("SageMaker response missing 'quantiles', falling back to statistical model")
         return None
@@ -657,20 +704,15 @@ def sagemaker_forecast(df: pd.DataFrame, horizon: int) -> Optional[pd.DataFrame]
     return out.head(horizon)
 
 
-def make_forecast(df: pd.DataFrame, horizon: int) -> Tuple[pd.DataFrame, str]:
+def make_forecast(df: pd.DataFrame, horizon: int, product_id: str, warehouse_id: str) -> Tuple[pd.DataFrame, str]:
     """Generate forecast with caching support."""
-    # Determine which method will be used
     method = 'sagemaker-deepar' if SAGEMAKER_ENDPOINT_NAME else 'exponential-smoothing'
     
-    # Check cache first
-    product_id = getattr(df, 'attrs', {}).get('product_id', '') if hasattr(df, 'attrs') else ''
-    warehouse_id = getattr(df, 'attrs', {}).get('warehouse_id', '') if hasattr(df, 'attrs') else ''
     cached = forecast_cache.get(product_id, warehouse_id, 
                                  horizon, df, method)
     if cached is not None:
         return cached, method + '-cached'
     
-    # Generate forecast
     forecast = sagemaker_forecast(df, horizon)
     if forecast is not None:
         result = forecast
@@ -679,7 +721,6 @@ def make_forecast(df: pd.DataFrame, horizon: int) -> Tuple[pd.DataFrame, str]:
         result = statistical_forecast(df, horizon)
         actual_method = 'exponential-smoothing'
     
-    # Cache the result
     forecast_cache.set(product_id, warehouse_id, 
                        horizon, df, actual_method, result)
     
@@ -783,7 +824,6 @@ def _load_or_404(product_id: str, warehouse_id: str) -> pd.DataFrame:
         raise HTTPException(status_code=422, detail=str(e))
     if df.empty:
         raise HTTPException(status_code=404, detail="No historical data for this product/warehouse")
-    # Attach metadata for cache key generation (safe for pandas < 1.5)
     if hasattr(df, 'attrs'):
         df.attrs['product_id'] = product_id
         df.attrs['warehouse_id'] = warehouse_id
@@ -815,12 +855,11 @@ def health():
 def forecast(req: ForecastRequest):
     df = _load_or_404(req.product_id, req.warehouse_id)
     try:
-        result, method = make_forecast(df, req.forecast_horizon)
+        result, method = make_forecast(df, req.forecast_horizon, req.product_id, req.warehouse_id)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     total = float(result['mean'].sum())
     publish_cloudwatch_metric('ForecastsGenerated', 1)
-    # Track cache hit/miss
     cache_stats = forecast_cache.get_stats()
     publish_cloudwatch_metric('ForecastCacheHitRate', cache_stats['hit_rate'] * 100, 'Percent')
     store_in_opensearch('forecasts', {'product_id': req.product_id, 'warehouse_id': req.warehouse_id,
@@ -845,7 +884,7 @@ def reorder(req: ReorderRequest):
 @app.post('/what-if')
 def what_if(scenario: WhatIfScenario, current_stock: int = Query(..., ge=0)):
     df = _load_or_404(scenario.product_id, scenario.warehouse_id)
-    result, method = make_forecast(df, scenario.duration_days)
+    result, method = make_forecast(df, scenario.duration_days, scenario.product_id, scenario.warehouse_id)
     baseline = float(result['mean'].sum())
     adjusted = baseline * scenario.demand_multiplier
     remaining = current_stock - adjusted
@@ -868,7 +907,7 @@ def anomalies(product_id: str, warehouse_id: str, threshold: float = Query(3.0, 
 @app.post('/insights')
 def insights(req: InsightsRequest):
     df = _load_or_404(req.product_id, req.warehouse_id)
-    result, method = make_forecast(df, req.forecast_horizon)
+    result, method = make_forecast(df, req.forecast_horizon, req.product_id, req.warehouse_id)
     calc = calculate_reorder(req.product_id, req.warehouse_id, req.current_stock, _daily(df).tail(90),
                              req.lead_time_days, req.service_level)
     alert = build_alert(calc)
@@ -877,24 +916,37 @@ def insights(req: InsightsRequest):
                'forecast_total_demand': round(float(result['mean'].sum()), 1),
                'forecast_peak_day': result.loc[result['mean'].idxmax(), 'date'].date().isoformat(),
                'alert': alert.model_dump() if alert else None}
+    
+    # Check insights cache first
+    cached = insights_cache.get(req.product_id, req.warehouse_id, req.forecast_horizon)
+    if cached is not None:
+        return {**context, 'insights': cached}
+    
     try:
         narrative = generate_insights(context)
     except Exception as e:
         logger.error(f"Insight generation failed: {e}")
         raise HTTPException(status_code=502, detail="Could not generate insights")
+    
+    insights_cache.set(req.product_id, req.warehouse_id, req.forecast_horizon, narrative)
+    
     return {**context, 'insights': narrative}
 
 
 @app.get('/cache/stats')
 def cache_stats():
-    """Return forecast cache statistics."""
-    return forecast_cache.get_stats()
+    """Return forecast and insights cache statistics."""
+    return {
+        'forecast_cache': forecast_cache.get_stats(),
+        'insights_cache': insights_cache.get_stats()
+    }
 
 
 @app.post('/cache/clear')
 def clear_cache():
-    """Clear the forecast cache."""
+    """Clear the forecast and insights caches."""
     forecast_cache.clear()
+    insights_cache.clear()
     return {'status': 'cleared'}
 
 
