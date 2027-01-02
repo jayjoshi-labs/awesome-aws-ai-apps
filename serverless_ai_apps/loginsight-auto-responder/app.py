@@ -34,11 +34,14 @@ METRICS_NAMESPACE = os.getenv("METRICS_NAMESPACE", "LoginsightAutoResponder")
 DLQ_QUEUE_URL = os.getenv("DLQ_QUEUE_URL")            # optional SQS queue URL for failed events
 DLQ_MAX_RETRIES = int(os.getenv("DLQ_MAX_RETRIES", "3"))
 
-# LLM input sanitization limits
+# Input sanitization limits
 MAX_LOG_SAMPLE_LENGTH = int(os.getenv("MAX_LOG_SAMPLE_LENGTH", "4000"))
 # Batch processing configuration
 BATCH_MAX_LINES = int(os.getenv("BATCH_MAX_LINES", "50"))
 BATCH_MAX_CHARS = int(os.getenv("BATCH_MAX_CHARS", str(MAX_LOG_SAMPLE_LENGTH)))
+
+# SQS message size limit (256 KB) and buffer for other DLQ fields
+DLQ_MAX_MESSAGE_SIZE = 256 * 1024  # 262144 bytes; reserved ~500 bytes for metadata
 
 # ----------------------------------------------------------------------
 # Structured JSON logging with correlation ID support
@@ -288,7 +291,6 @@ def _sanitize_log_sample(log_sample: str) -> str:
     Sanitize log sample to prevent prompt injection attacks.
     
     - Limits length to prevent token exhaustion
-    - Escapes curly braces to prevent template manipulation
     - Removes potential prompt injection patterns
     - Strips control characters
     """
@@ -299,9 +301,6 @@ def _sanitize_log_sample(log_sample: str) -> str:
     if len(log_sample) > MAX_LOG_SAMPLE_LENGTH:
         log_sample = log_sample[:MAX_LOG_SAMPLE_LENGTH] + "... [truncated]"
         logger.debug("Log sample truncated", extra={"original_length": len(log_sample), "max_length": MAX_LOG_SAMPLE_LENGTH})
-    
-    # Escape curly braces to prevent template injection
-    log_sample = log_sample.replace("{", "{{").replace("}", "}}")
     
     # Remove potential prompt injection patterns (case-insensitive)
     injection_patterns = [
@@ -329,9 +328,44 @@ def _sanitize_log_sample(log_sample: str) -> str:
     return log_sample
 
 
+def _sanitize_markdown(text: str) -> str:
+    """
+    Escape special markdown characters to prevent injection/formatting breaks in webhooks.
+    
+    Characters escaped: \ ` * _ [ ] ( ) ~ > # + = | { } !
+    """
+    if not text:
+        return ""
+    return re.sub(r'([\\`*_\[\]()~>#+=|{}\!])', r'\\\1', text)
+
+
 # ----------------------------------------------------------------------
 # Helper functions
 # ----------------------------------------------------------------------
+def _truncate_event_for_dlq(event: Dict[str, Any], max_size: int = DLQ_MAX_MESSAGE_SIZE) -> Dict[str, Any]:
+    """
+    Ensure the event serialized size fits within the SQS message limit.
+    If the serialized event exceeds max_size, return a truncated summary dict.
+    Otherwise, return the original event unchanged.
+    """
+    event_serialized = json.dumps(event, default=str)
+    event_size = len(event_serialized.encode('utf-8'))
+    
+    # Leave room for other DLQ message fields (error, retry_count, failed_at, correlation_id, etc.)
+    max_event_payload = max_size - 500
+    
+    if event_size <= max_event_payload:
+        return event
+    
+    # Summarize: mark as truncated and include a size-capped preview
+    return {
+        "truncated": True,
+        "original_size": event_size,
+        "note": "Event exceeded DLQ message size limit (~256KB). Original event data was truncated for successful DLQ delivery.",
+        "preview": event_serialized[:max_event_payload - 50] + "... [truncated by LogInsight AutoResponder]"
+    }
+
+
 def _parse_json_response(text: str) -> Dict[str, Any]:
     """Safely parse JSON from LLM response."""
     try:
@@ -391,10 +425,22 @@ def _send_to_dlq(event: Dict[str, Any], error: str, retry_count: int = 0) -> boo
     """
     Send a failed log event to the dead letter queue (SQS) for later reprocessing.
     Returns True if successfully queued, False otherwise.
+    
+    Retry tracking: extracts existing retry_count from the event if present
+    (enabling correct tracking across DLQ reprocessing attempts), otherwise uses
+    the provided retry_count parameter. The >= DLQ_MAX_RETRIES check now correctly
+    triggers when retry limits are exceeded.
     """
     if not sqs_client or not DLQ_QUEUE_URL:
         logger.debug("DLQ not configured, skipping dead letter queue")
         return False
+
+    # Extract existing retry count from event for DLQ reprocessing tracking.
+    # If the event already carries a retry_count (e.g., from a previous DLQ attempt),
+    # it will be used; otherwise the function starts from the provided retry_count (default 0).
+    existing_retry = event.get("retry_count")
+    if isinstance(existing_retry, int):
+        retry_count = existing_retry
 
     # Check retry limit
     if retry_count >= DLQ_MAX_RETRIES:
@@ -402,8 +448,11 @@ def _send_to_dlq(event: Dict[str, Any], error: str, retry_count: int = 0) -> boo
         emit_metric("DLQMaxRetriesExceeded")
         return False
 
+    # Truncate or summarize event if it exceeds SQS message size limit
+    truncated_event = _truncate_event_for_dlq(event)
+
     dlq_message = {
-        "original_event": event,
+        "original_event": truncated_event,
         "error": error,
         "retry_count": retry_count + 1,
         "failed_at": datetime.now(timezone.utc).isoformat(),
@@ -621,7 +670,7 @@ def _process_s3_object(bucket: str, key: str) -> None:
         obj = s3_client.get_object(Bucket=bucket, Key=key)
         # Stream the object line by line
         for line_bytes in obj["Body"].iter_lines():
-            line = line_bytes.decode("utf-8")
+            line = line_bytes.decode("utf-8", errors="replace")
             if line.strip():
                 batch.append(line)
                 line_count += 1
@@ -653,9 +702,9 @@ def _process_s3_object(bucket: str, key: str) -> None:
 def _notify_incident(incident: Dict[str, Any]) -> None:
     """Post the incident to the configured Slack and/or Teams webhooks."""
     text = (
-        f"*[{str(incident.get('severity', 'medium')).upper()}] {incident.get('title')}*\n"
-        f"{incident.get('description')}\n"
-        f"*Remediation:* {incident.get('remediation')}\n"
+        f"*[{_sanitize_markdown(str(incident.get('severity', 'medium'))).upper()}] {_sanitize_markdown(incident.get('title'))}*\n"
+        f"{_sanitize_markdown(incident.get('description'))}\n"
+        f"*Remediation:* {_sanitize_markdown(incident.get('remediation'))}\n"
         f"Source: {incident.get('source')} | Incident ID: {incident.get('id')}"
     )
     

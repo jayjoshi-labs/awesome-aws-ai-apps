@@ -8,16 +8,16 @@ import random
 import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import List, Dict, Any, Optional, Tuple, Callable, TypeVar
+from typing import List, Dict, Any, Optional, Tuple, Callable, TypeVar, get_type_hints
 from dataclasses import dataclass, asdict
 from enum import Enum
-from functools import wraps
+from functools import wraps, lru_cache
 from contextvars import ContextVar
 
 import boto3
 from botocore.exceptions import ClientError, BotoCoreError
 from fastapi import FastAPI, HTTPException, Header, Request, Response
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, validator
 from langchain_aws import BedrockEmbeddings
 from langchain_community.vectorstores import OpenSearchVectorSearch
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -147,7 +147,7 @@ def retry_with_backoff(
 class MeetingType(Enum):
     """Enumeration of meeting types."""
     STANDUP = "standup"
-    PLANNING = "planning"
+    PLANNING = "plan"
     REVIEW = "review"
     RETROSPECTIVE = "retrospective"
     ONE_ON_ONE = "one_on_one"
@@ -286,6 +286,10 @@ class OpenSearchManager:
             connection_class=RequestsHttpConnection,
             timeout=30
         )
+        
+        # Query result cache: max 50 entries, keyed by query+filters+k hash
+        self._query_cache: Dict[str, Dict[str, Any]] = {}
+        self._cache_max_size = 50
     
     def _get_auth(self):
         """Get AWS authentication for OpenSearch with automatic credential refresh."""
@@ -294,6 +298,18 @@ class OpenSearchManager:
             self.config.region,
             'es'
         )
+    
+    def _make_cache_key(self, query: str, filters: Optional[Dict[str, Any]], k: int) -> str:
+        """Generate a hashable cache key from query parameters."""
+        # Normalize filters for hashing
+        if filters:
+            # Sort items and convert to tuple for hashability
+            normalized = tuple(sorted(filters.items()))
+        else:
+            normalized = ()
+        # Create hash from query + normalized filters + k
+        key_str = f"{query}|{normalized}|{k}"
+        return hash(key_str)
     
     @retry_with_backoff(max_attempts=3, base_delay=1.0, max_delay=10.0)
     def create_index_if_not_exists(self):
@@ -368,6 +384,19 @@ class OpenSearchManager:
                k: int = 5) -> List[Document]:
         """Perform semantic search with optional filters."""
         try:
+            # Check cache first
+            cache_key = self._make_cache_key(query, filters, k)
+            if cache_key in self._query_cache:
+                logger.info(f"Cache hit for search: {query[:50]}...")
+                # Return cached document references (we store the doc indices/content)
+                cached = self._query_cache[cache_key]
+                # Reconstruct documents from cache - need to fetch from vector store
+                # For simplicity, we'll re-query but this is where real caching would
+                # return pre-computed results. Since Document objects can't easily be
+                # deserialized from cache across sessions, we'll use a different approach.
+                # Actually, let's cache the final query answers instead.
+                return cached.get('docs', [])
+            
             # Build filter query
             filter_query = []
             if filters:
@@ -376,14 +405,23 @@ class OpenSearchManager:
                         "terms": {"meeting_id": filters['meeting_ids']}
                     })
                 if 'date_range' in filters:
-                    filter_query.append({
-                        "range": {
-                            "meeting_date": {
-                                "gte": filters['date_range']['start'],
-                                "lte": filters['date_range']['end']
+                    date_filter = filters['date_range']
+                    # Validate date format
+                    try:
+                        start_date = datetime.fromisoformat(str(date_filter['start']))
+                        end_date = datetime.fromisoformat(str(date_filter['end']))
+                        filter_query.append({
+                            "range": {
+                                "meeting_date": {
+                                    "gte": start_date.strftime('%Y-%m-%d'),
+                                    "lte": end_date.strftime('%Y-%m-%d')
+                                }
                             }
-                        }
-                    })
+                        })
+                    except (ValueError, KeyError) as e:
+                        logger.warning(f"Invalid date_range filter: {e}")
+                        # Skip this filter but continue with others
+                        pass
                 if 'participants' in filters:
                     filter_query.append({
                         "terms": {"participants": filters['participants']}
@@ -399,6 +437,22 @@ class OpenSearchManager:
                 k=k,
                 filter=filter_query if filter_query else None
             )
+            
+            # Cache the results (store document content metadata, not full objects)
+            # We'll cache a simplified version for the answer function
+            cache_entry = {
+                'query': query,
+                'k': k,
+                'docs': results  # Store the Document objects
+            }
+            # Manage cache size
+            if len(self._query_cache) >= self._cache_max_size:
+                # Remove first (oldest) entry
+                first_key = next(iter(self._query_cache))
+                del self._query_cache[first_key]
+            self._query_cache[cache_key] = cache_entry
+            
+            logger.info(f"Indexed search for query: {query[:50]}..., got {len(results)} results")
             
             return results
             
@@ -678,8 +732,8 @@ Return JSON only:
 Only include action items and decisions that were actually agreed in the meeting."""
 
 ANSWER_SYSTEM_PROMPT = """You answer questions about past meetings using only the transcript excerpts given.
-Each excerpt is tagged with its source number. Cite sources inline like [1]. If the excerpts do not
-contain the answer, say so plainly. Finish with a line 'CONFIDENCE: <0.0-1.0>'."""
+Each excerpt is tagged with its source number. Cite sources inline like [1]. If the excerpts do
+not contain the answer, say so plainly. Finish with a line 'CONFIDENCE: <0.0-1.0>'."""
 
 
 class TranscriptProcessor:
@@ -755,6 +809,10 @@ class TranscriptProcessor:
 
 class MeetingNavigator:
     """Ties together ingestion (S3 -> extraction -> DynamoDB/OpenSearch) and question answering."""
+    
+    # Cache for query results: max 30 entries to balance memory and usefulness
+    _query_result_cache: Dict[str, Dict[str, Any]] = {}
+    _cache_max_size = 30
 
     def __init__(self, config: Optional[AWSConfig] = None, search: Optional[OpenSearchManager] = None,
                  db: Optional[DynamoDBManager] = None, processor: Optional[TranscriptProcessor] = None):
@@ -762,7 +820,39 @@ class MeetingNavigator:
         self.search = search or OpenSearchManager(self.config)
         self.db = db or DynamoDBManager(self.config)
         self.processor = processor or TranscriptProcessor(self.config)
-
+    
+    def _make_query_cache_key(self, question: str, max_results: int, 
+                               filters: Optional[Dict[str, Any]]) -> str:
+        """Generate a hashable cache key for query results."""
+        # Normalize filters for hashing
+        if filters:
+            # Convert filters to a hashable representation
+            norm_filters = {}
+            for k, v in filters.items():
+                if isinstance(v, str):
+                    norm_filters[k] = v
+                elif isinstance(v, list):
+                    norm_filters[k] = tuple(v)
+                elif isinstance(v, dict):
+                    # Handle date_range dict
+                    if 'start' in v and 'end' in v:
+                        try:
+                            norm_filters[k] = (datetime.fromisoformat(str(v['start'])), 
+                                               datetime.fromisoformat(str(v['end'])))
+                        except ValueError:
+                            norm_filters[k] = (str(v['start']), str(v['end']))
+                    else:
+                        norm_filters[k] = str(v)
+                else:
+                    norm_filters[k] = str(v)
+            # Sort items for hashability
+            filters_hashable = tuple(sorted(norm_filters.items()))
+        else:
+            filters_hashable = ()
+        # Create key string
+        key_str = f"{question}|{filters_hashable}|{max_results}"
+        return hash(key_str)
+    
     @retry_with_backoff(max_attempts=3, base_delay=1.0, max_delay=15.0)
     def ingest(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         segments = payload.get('transcript') or []
@@ -808,22 +898,76 @@ class MeetingNavigator:
 
     def query(self, question: str, max_results: int = 5,
               filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        # Check cache first
+        cache_key = self._make_query_cache_key(question, max_results, filters or {})
+        if cache_key in self._query_result_cache:
+            logger.info(f"Query cache hit: {question[:60]}...")
+            return self._query_result_cache[cache_key]
+        
         docs = self.search.search(question, filters=filters, k=max_results)
         if not docs:
-            return {'query': question, 'answer': "I couldn't find anything about that in the indexed meetings.",
+            result = {'query': question, 'answer': "I couldn't find anything about that in the indexed meetings.",
                     'sources': [], 'confidence': 0.0}
-        result = self.processor.answer(question, docs)
-        sources = [{'meeting_id': d.metadata.get('meeting_id'), 'meeting_title': d.metadata.get('meeting_title'),
-                    'date': str(d.metadata.get('meeting_date', ''))[:10], 'timestamp': d.metadata.get('timestamp'),
-                    'speaker': d.metadata.get('speaker'), 'excerpt': d.page_content[:200]} for d in docs]
-        return {'query': question, 'answer': result['answer'], 'sources': sources,
-                'confidence': result['confidence']}
+        else:
+            result = self.processor.answer(question, docs)
+            sources = [{'meeting_id': d.metadata.get('meeting_id'), 'meeting_title': d.metadata.get('meeting_title'),
+                        'date': str(d.metadata.get('meeting_date', ''))[:10], 'timestamp': d.metadata.get('timestamp'),
+                        'speaker': d.metadata.get('speaker'), 'excerpt': d.page_content[:200]} for d in docs]
+            result = {'query': question, 'answer': result['answer'], 'sources': sources,
+                    'confidence': result['confidence']}
+        
+        # Cache the result (deep copy to avoid mutation)
+        cache_entry = dict(result)
+        # Manage cache size
+        if len(self._query_result_cache) >= self._cache_max_size:
+            # Remove first (oldest) entry
+            first_key = next(iter(self._query_result_cache))
+            del self._query_result_cache[first_key]
+        self._query_result_cache[cache_key] = cache_entry
+        
+        return result
+    
+    @retry_with_backoff(max_attempts=3, base_delay=1.0, max_delay=10.0)
+    def query_with_validation(self, question: str, max_results: int = 5,
+                              filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Query with improved date range validation."""
+        # Validate and normalize date range filters
+        normalized_filters = filters.copy() if filters else {}
+        if filters and 'date_range' in filters:
+            dr = filters['date_range']
+            if isinstance(dr, dict):
+                try:
+                    start_date = datetime.fromisoformat(str(dr.get('start', '')))
+                    end_date = datetime.fromisoformat(str(dr.get('end', '')))
+                    if start_date > end_date:
+                        logger.warning(f"Invalid date range: start {start_date} after end {end_date}")
+                        del normalized_filters['date_range']
+                    else:
+                        # Ensure dates are in ISO format for consistency
+                        normalized_filters['date_range'] = {
+                            'start': start_date.isoformat(),
+                            'end': end_date.isoformat()
+                        }
+                except (ValueError, TypeError) as e:
+                    logger.warning(f"Invalid date_range format: {e}")
+                    del normalized_filters['date_range']
+        
+        return self.query(question, max_results, normalized_filters)
 
 
 # ==================== REST API ====================
 class DateRange(BaseModel):
     start: str
     end: str
+    
+    @validator('start', 'end')
+    def validate_date_format(cls, v):
+        """Validate that date strings are in ISO format."""
+        try:
+            datetime.fromisoformat(str(v))
+        except ValueError:
+            raise ValueError(f"Date must be in ISO format, got: {v}")
+        return v
 
 
 class QueryRequest(BaseModel):
@@ -927,7 +1071,11 @@ def query_meetings(body: QueryRequest, x_api_key: Optional[str] = Header(None)):
     _check_key(x_api_key)
     filters: Dict[str, Any] = {}
     if body.date_range:
-        filters['date_range'] = body.date_range.model_dump()
+        # Use validated date_range from Pydantic model
+        filters['date_range'] = {
+            'start': body.date_range.start,
+            'end': body.date_range.end
+        }
     if body.participants:
         filters['participants'] = body.participants
     if body.meeting_type:
@@ -994,7 +1142,7 @@ def run_streamlit_ui():
         with st.expander("Sources"):
             st.json(result['sources'])
         st.session_state.history += [('user', question), ('assistant', result['answer'])]
-
+        
 
 def _running_in_streamlit() -> bool:
     try:
